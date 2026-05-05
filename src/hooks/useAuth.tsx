@@ -19,6 +19,7 @@ interface AuthCtx {
   refreshHasPasskey: () => Promise<void>;
   unlockApp: () => Promise<boolean>;
   setupPasskey: () => Promise<void>;
+  switchRole: (newRole: "teacher" | "student") => Promise<void>;
 }
 
 const AuthContext = createContext<AuthCtx>({
@@ -36,6 +37,7 @@ const AuthContext = createContext<AuthCtx>({
   refreshHasPasskey: async () => {},
   unlockApp: async () => true,
   setupPasskey: async () => {},
+  switchRole: async () => {},
 });
 
 export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
@@ -81,7 +83,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
           localStorage.removeItem("pending_role");
           const { error: insertError } = await supabase.database
             .from("user_roles")
-            .upsert([{ user_id: userId, role: pendingRole }], { onConflict: "user_id" });
+            .insert([{ user_id: userId, role: pendingRole }]);
           if (!insertError) {
             setRole(pendingRole);
             return;
@@ -255,6 +257,20 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     } catch (err) {
       if (err instanceof DOMException && err.name === "NotAllowedError") {
         toast.error("Authentication cancelled.");
+      } else if (
+        err instanceof DOMException &&
+        (err.name === "InvalidStateError" || err.name === "SecurityError" || err.name === "UnknownError")
+      ) {
+        // Credentials were registered on a different domain — clear stale entries and unlock
+        console.warn("Passkey domain mismatch, clearing stale credentials:", err);
+        await (supabase.database as any)
+          .from("passkey_credentials")
+          .delete()
+          .eq("user_id", user.id);
+        setHasPasskey(false);
+        setPasskeyEnabled(false);
+        setIsAppLocked(false);
+        return true;
       } else {
         console.error("unlockApp error:", err);
         toast.error("Authentication failed. Please try again.");
@@ -275,31 +291,30 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       subscription = res?.data?.subscription;
     }
 
-    if (auth.getCurrentSession) {
-      auth.getCurrentSession()
-        .then(({ data: { session } }: any) => {
-          if (!initializedRef.current) {
-            initializedRef.current = true;
-            handleSession(session);
-          }
-        })
-        .catch((err: any) => {
-          console.error("getCurrentSession error:", err);
-          if (!initializedRef.current) {
-            initializedRef.current = true;
-            setLoading(false);
-            setRoleLoading(false);
-          }
-        });
-    } else {
-      setTimeout(() => {
+    // Use getCurrentUser() — the InsForge SDK method that handles CSRF + refresh correctly
+    const initAuth = auth.getCurrentUser
+      ? auth.getCurrentUser()
+      : auth.getCurrentSession
+        ? auth.getCurrentSession().then(({ data }: any) => ({ data: { user: data?.session?.user ?? null, session: data?.session ?? null } }))
+        : Promise.resolve({ data: { user: null, session: null } });
+
+    initAuth
+      .then(({ data }: any) => {
+        if (!initializedRef.current) {
+          initializedRef.current = true;
+          // getCurrentUser returns { user } — wrap into session shape handleSession expects
+          const session = data?.session ?? (data?.user ? { user: data.user } : null);
+          handleSession(session);
+        }
+      })
+      .catch((err: any) => {
+        console.error("Auth init error:", err);
         if (!initializedRef.current) {
           initializedRef.current = true;
           setLoading(false);
           setRoleLoading(false);
         }
-      }, 2000);
-    }
+      });
 
     const safetyTimer = setTimeout(() => {
       if (!initializedRef.current) {
@@ -316,6 +331,31 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     };
   }, []);
 
+  /** Switches the user's role between teacher and student. */
+  const switchRole = async (newRole: "teacher" | "student") => {
+    const uid = userRef.current?.id;
+    if (!uid) {
+      toast.error("Not authenticated.");
+      return;
+    }
+    try {
+      const { error } = await supabase.database
+        .from("user_roles")
+        .update([{ role: newRole }])
+        .eq("user_id", uid);
+      if (error) {
+        console.error("switchRole error:", error);
+        toast.error("Could not switch role. Please try again.");
+        return;
+      }
+      setRole(newRole);
+      toast.success(`Switched to ${newRole === "teacher" ? "Teacher" : "Student"} view`);
+    } catch (err) {
+      console.error("switchRole exception:", err);
+      toast.error("Could not switch role.");
+    }
+  };
+
   const signOut = async () => {
     await supabase.auth.signOut();
     setUser(null);
@@ -330,6 +370,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     initializedRef.current = false;
     lockedThisSessionRef.current = false;
     sessionStorage.removeItem("passkey_prompt_dismissed");
+    localStorage.removeItem("isVerifiedTeacher");
   };
 
   return (
@@ -338,7 +379,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         user, session, loading, role, roleLoading, signOut,
         isAppLocked, setIsAppLocked,
         passkeyEnabled, hasPasskey, passkeyLoading,
-        refreshHasPasskey, unlockApp, setupPasskey,
+        refreshHasPasskey, unlockApp, setupPasskey, switchRole,
       }}
     >
       {children}

@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS resume_candidates (
   screening_id UUID REFERENCES resume_screenings(id) ON DELETE CASCADE NOT NULL,
   file_name TEXT NOT NULL,
   extracted_text TEXT NOT NULL,
-  match_score NUMERIC DEFAULT 0 NOT NULL,
+  match_score NUMERIC DEFAULT 0 NOT NULL, 
   extracted_skills TEXT[] DEFAULT '{}'::TEXT[] NOT NULL,
   missing_skills TEXT[] DEFAULT '{}'::TEXT[] NOT NULL,
   summary TEXT,
